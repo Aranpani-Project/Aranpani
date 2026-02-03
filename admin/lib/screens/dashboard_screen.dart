@@ -6,6 +6,7 @@ import 'package:google_fonts/google_fonts.dart';
 // --- IMPORTS ---
 import 'district_places_screen.dart';
 import 'temple_detail_screen.dart'; 
+import 'completed_temple_detail_screen.dart'; // Ensure this is imported
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({Key? key}) : super(key: key);
@@ -15,12 +16,13 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
-  int activeTab = 0; 
+  int activeTab = 0; // 0: Projects, 1: Users, 2: Completed (NEW TAB)
   String searchQuery = '';
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   List<Map<String, dynamic>> districts = [];
   List<Map<String, dynamic>> users = [];
+  List<Map<String, dynamic>> completedProjects = []; // List for Tab 3
   List<Map<String, dynamic>> notifications = [];
   Map<String, String> _projectNamesCache = {}; 
   bool isLoading = true;
@@ -46,15 +48,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void _startRealTimeListeners() {
     setState(() => isLoading = true);
 
-    // 1. Listen to Projects (Cache names for notifications)
+    // 1. Listen to Projects (Handles Dashboard & Completed Tab)
     _projectsSubscription = FirebaseFirestore.instance
         .collection('projects')
         .snapshots()
         .listen((projectsSnap) {
       
       for (var doc in projectsSnap.docs) {
-        // Cache the 'place' (Area) name mapped to the Project ID
-        _projectNamesCache[doc.id] = (doc.data()['place'] ?? 'Unknown Area').toString();
+        _projectNamesCache[doc.id] = (doc.data()['place'] ?? 'Unknown Project').toString();
       }
 
       // 2. Listen to Users
@@ -67,53 +68,40 @@ class _DashboardScreenState extends State<DashboardScreen> {
       });
     });
 
-    // 3. Listen to Completion Requests
+    // 3. Listen to Notifications
     _requestsSubscription = FirebaseFirestore.instance
         .collection('project_completion_requests')
         .where('status', isEqualTo: 'pending')
         .snapshots()
         .listen((requestsSnap) {
-      
       _processNotifications(requestsSnap);
-      
-    }, onError: (e) {
-      print("🔥 FIREBASE ERROR: $e"); 
-    });
+    }, onError: (e) => print("Firebase Error: $e"));
   }
 
   void _processNotifications(QuerySnapshot snap) {
     List<Map<String, dynamic>> newNotifications = [];
-    
     for (var doc in snap.docs) {
       final data = doc.data() as Map<String, dynamic>;
       final projectId = (data['projectId'] ?? '').toString();
-      
-      // Get the Area Name from cache
       final areaName = _projectNamesCache[projectId] ?? 'Unknown Area';
       
       newNotifications.add({
         'id': doc.id, 
         'type': 'completion_request',
         'projectId': projectId,
-        // --- UPDATED TEXT HERE ---
         'message': 'Project Completion Request : $areaName',
-        'time': data['createdAt'], 
+        'time': data['createdAt'],
         'read': false,
       });
     }
-
-    // Sort manually (Newest First)
+    // Sort Newest First
     newNotifications.sort((a, b) {
       Timestamp tA = a['time'] is Timestamp ? a['time'] : Timestamp.now();
       Timestamp tB = b['time'] is Timestamp ? b['time'] : Timestamp.now();
       return tB.compareTo(tA);
     });
 
-    if (mounted) {
-      setState(() {
-        notifications = newNotifications;
-      });
-    }
+    if (mounted) setState(() => notifications = newNotifications);
   }
 
   String _formatTime(dynamic timestamp) {
@@ -125,10 +113,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return 'Just now';
   }
 
-  // --- Handle Click with Loading Indicator ---
   Future<void> _handleNotificationClick(String projectId) async {
-    Navigator.pop(context); // Close Drawer
-
+    Navigator.pop(context);
     if (projectId.isEmpty) return;
 
     showDialog(
@@ -139,27 +125,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     try {
       final doc = await FirebaseFirestore.instance.collection('projects').doc(projectId).get();
-
-      if (mounted) Navigator.pop(context); // Close Loader
+      if (mounted) Navigator.pop(context);
 
       if (doc.exists && mounted) {
         Navigator.push(
           context, 
           MaterialPageRoute(
-            builder: (_) => TempleDetailScreen(
-              templeId: projectId, 
-              initialTempleData: doc.data()!
-            )
+            builder: (_) => TempleDetailScreen(templeId: projectId, initialTempleData: doc.data()!)
           )
-        );
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Project not found")),
         );
       }
     } catch (e) {
       if (mounted) Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Error: $e")));
     }
   }
 
@@ -168,6 +145,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       final Set<String> idsWithOngoing = {};
       final Set<String> idsWithProposals = {};
       final Map<String, Map<String, dynamic>> byDistrict = {};
+      final List<Map<String, dynamic>> completedList = []; // For Tab 3
 
       for (final doc in projectsSnap.docs) {
         final data = doc.data() as Map<String, dynamic>;
@@ -176,75 +154,65 @@ class _DashboardScreenState extends State<DashboardScreen> {
         final String status = (data['status'] ?? 'pending').toString().toLowerCase();
         final bool isSanctioned = data['isSanctioned'] == true;
 
+        // User Stats Logic
         if (uId.isNotEmpty) {
           idsWithProposals.add(uId);
-          if (isSanctioned || status == 'ongoing') {
-            idsWithOngoing.add(uId);
+          if (isSanctioned || status == 'ongoing') idsWithOngoing.add(uId);
+        }
+
+        // COMPLETED PROJECTS LOGIC (New Tab)
+        if (status == 'completed') {
+          Map<String, dynamic> projectData = Map.from(data);
+          projectData['id'] = doc.id;
+          projectData['projectId'] = doc.id; 
+          completedList.add(projectData);
+        }
+
+        // District Logic
+        if (dName.isNotEmpty && dName.toLowerCase() != 'null') {
+          final entry = byDistrict.putIfAbsent(dName, () => {
+            'id': dName, 'name': dName, 'places': 0, 'newRequests': 0, '_placeSet': <String>{},
+          });
+
+          final placeName = (data['place'] ?? '').toString();
+          if (placeName.isNotEmpty) {
+            (entry['_placeSet'] as Set<String>).add(placeName);
+            entry['places'] = (entry['_placeSet'] as Set<String>).length;
           }
-        }
 
-        if (dName.isEmpty || dName.toLowerCase() == 'null') continue;
-
-        final entry = byDistrict.putIfAbsent(dName, () {
-          return <String, dynamic>{
-            'id': dName,
-            'name': dName,
-            'places': 0,
-            'newRequests': 0,
-            '_placeSet': <String>{},
-          };
-        });
-
-        final placeName = (data['place'] ?? '').toString();
-        if (placeName.isNotEmpty) {
-          (entry['_placeSet'] as Set<String>).add(placeName);
-          entry['places'] = (entry['_placeSet'] as Set<String>).length;
-        }
-
-        if (!isSanctioned && status == 'pending') {
-          entry['newRequests'] = (entry['newRequests'] as int) + 1;
+          if (!isSanctioned && status == 'pending') {
+            entry['newRequests'] = (entry['newRequests'] as int) + 1;
+          }
         }
       }
 
+      // Process Users
       final List<Map<String, dynamic>> allUsers = usersSnap.docs.map((doc) {
         final data = doc.data() as Map<String, dynamic>;
-        final String currentUserId = doc.id;
-        
-        String sanitize(dynamic value) {
-          if (value == null) return 'Not Assigned';
-          String valStr = value.toString().trim();
-          if (valStr.isEmpty || valStr.toLowerCase() == 'null') return 'Not Assigned';
-          return valStr;
-        }
-
         return {
-          'id': currentUserId,
-          'name': data['name'] ?? data['contactName'] ?? 'Unknown User',
+          'id': doc.id,
+          'name': data['name'] ?? data['contactName'] ?? 'Unknown',
           'phone': data['phone'] ?? data['phoneNumber'] ?? 'N/A',
-          'district': sanitize(data['district']),
-          'taluk': sanitize(data['taluk']),
-          'isOngoing': idsWithOngoing.contains(currentUserId),
-          'hasProposal': idsWithProposals.contains(currentUserId),
+          'district': data['district'] ?? 'N/A',
+          'taluk': data['taluk'] ?? 'N/A',
+          'isOngoing': idsWithOngoing.contains(doc.id),
+          'hasProposal': idsWithProposals.contains(doc.id),
         };
       }).toList();
 
-      allUsers.sort((a, b) => a['name'].toString().toLowerCase().compareTo(b['name'].toString().toLowerCase()));
+      allUsers.sort((a, b) => a['name'].toString().compareTo(b['name'].toString()));
 
       if (mounted) {
         setState(() {
           districts = byDistrict.values.toList();
-          districts.sort((a, b) {
-            int countA = a['newRequests'] as int;
-            int countB = b['newRequests'] as int;
-            if (countB != countA) return countB.compareTo(countA);
-            return a['name'].toString().compareTo(b['name'].toString());
-          });
+          districts.sort((a, b) => (b['newRequests'] as int).compareTo(a['newRequests'] as int));
           users = allUsers;
+          completedProjects = completedList; // Update completed list
           isLoading = false;
         });
       }
     } catch (e) {
-      debugPrint('Error processing data: $e');
+      debugPrint('Error: $e');
     }
   }
 
@@ -254,29 +222,33 @@ class _DashboardScreenState extends State<DashboardScreen> {
       key: _scaffoldKey,
       backgroundColor: const Color(0xFFFFF7E8),
       endDrawer: _buildNotificationsDrawer(),
-      body: Builder(
-        builder: (innerContext) {
-          return Column(
-            children: [
-              _buildHeader(innerContext),
-              Expanded(
-                child: isLoading
-                    ? const Center(child: CircularProgressIndicator(color: Color(0xFF6D1B1B)))
-                    : Column(
-                        children: [
-                          _buildSearchBar(),
-                          Expanded(child: activeTab == 0 ? _buildDistrictsList() : _buildUsersList()),
-                        ],
+      body: Column(
+        children: [
+          _buildHeader(),
+          Expanded(
+            child: isLoading
+                ? const Center(child: CircularProgressIndicator(color: Color(0xFF6D1B1B)))
+                : Column(
+                    children: [
+                      _buildSearchBar(),
+                      Expanded(
+                        child: _buildCurrentTabList(), // Dynamic List based on Tab
                       ),
-              ),
-            ],
-          );
-        },
+                    ],
+                  ),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildHeader(BuildContext context) {
+  Widget _buildCurrentTabList() {
+    if (activeTab == 0) return _buildDistrictsList();
+    if (activeTab == 1) return _buildUsersList();
+    return _buildCompletedList(); // Tab 2: Completed Projects
+  }
+
+  Widget _buildHeader() {
     return Container(
       decoration: const BoxDecoration(
         gradient: LinearGradient(colors: [Color(0xFF6D1B1B), Color(0xFF4A1010)]),
@@ -292,10 +264,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 children: [
                   Row(
                     children: [
-                      IconButton(
-                        icon: const Icon(Icons.menu, color: Color(0xFFFFF4D6)), 
-                        onPressed: _showAdminMenu
-                      ),
+                      IconButton(icon: const Icon(Icons.menu, color: Color(0xFFFFF4D6)), onPressed: _showAdminMenu),
                       const SizedBox(width: 8),
                       const Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -310,11 +279,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ],
               ),
               const SizedBox(height: 16),
+              // --- 3 TABS ---
               Row(
                 children: [
                   Expanded(child: _buildTab('Projects', Icons.location_on, 0)),
                   const SizedBox(width: 8),
                   Expanded(child: _buildTab('Users', Icons.people, 1)),
+                  const SizedBox(width: 8),
+                  Expanded(child: _buildTab('Completed', Icons.verified, 2)), // Tab 2
                 ],
               ),
             ],
@@ -329,23 +301,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
       children: [
         IconButton(
           icon: const Icon(Icons.notifications, color: Color(0xFFFFF4D6)),
-          onPressed: () {
-            _scaffoldKey.currentState?.openEndDrawer();
-          },
+          onPressed: () => _scaffoldKey.currentState?.openEndDrawer(),
         ),
         if (notifications.isNotEmpty)
           Positioned(
-            right: 8,
-            top: 8,
+            right: 8, top: 8,
             child: Container(
               padding: const EdgeInsets.all(4),
               decoration: const BoxDecoration(color: Color(0xFFD4AF37), shape: BoxShape.circle),
-              constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
-              child: Text(
-                '${notifications.length}', 
-                style: const TextStyle(color: Color(0xFF6D1B1B), fontSize: 10, fontWeight: FontWeight.bold),
-                textAlign: TextAlign.center,
-              ),
+              child: Text('${notifications.length}', style: const TextStyle(color: Color(0xFF6D1B1B), fontSize: 10, fontWeight: FontWeight.bold)),
             ),
           ),
       ],
@@ -358,13 +322,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
       child: TextField(
         onChanged: (value) => setState(() => searchQuery = value),
         decoration: InputDecoration(
-          hintText: activeTab == 0 ? 'Search districts...' : 'Search name or phone...',
+          hintText: 'Search...',
           hintStyle: const TextStyle(color: Color(0xFF4A1010), fontSize: 14),
           prefixIcon: const Icon(Icons.search, color: Color(0xFF6D1B1B)),
           filled: true,
           fillColor: const Color(0xFFFFFBF2),
           border: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: const BorderSide(color: Color(0xFFB8962E))),
-          focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(16), borderSide: const BorderSide(color: Color(0xFFD4AF37), width: 2)),
         ),
       ),
     );
@@ -373,32 +336,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _buildTab(String label, IconData icon, int index) {
     final isActive = activeTab == index;
     return GestureDetector(
-      onTap: () => setState(() {
-        activeTab = index;
-        searchQuery = '';
-      }),
+      onTap: () => setState(() { activeTab = index; searchQuery = ''; }),
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 12),
         decoration: BoxDecoration(
           color: isActive ? const Color(0xFFD4AF37) : const Color(0xFFB8962E).withOpacity(0.3),
           borderRadius: BorderRadius.circular(16),
         ),
-        child: Row(
+        child: Column( 
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Icon(icon, size: 18, color: isActive ? const Color(0xFF6D1B1B) : Colors.white),
-            const SizedBox(width: 8),
-            Text(label, style: TextStyle(color: isActive ? const Color(0xFF6D1B1B) : Colors.white, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            Text(label, style: TextStyle(color: isActive ? const Color(0xFF6D1B1B) : Colors.white, fontWeight: FontWeight.w600, fontSize: 11)),
           ],
         ),
       ),
     );
   }
 
+  // --- LIST BUILDERS ---
+
   Widget _buildDistrictsList() {
     final filtered = districts.where((d) => d['name'].toString().toLowerCase().contains(searchQuery.toLowerCase())).toList();
     if (filtered.isEmpty) return const Center(child: Text("No districts found"));
-
     return ListView.builder(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       itemCount: filtered.length,
@@ -406,25 +367,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
         final district = filtered[index];
         return Card(
           color: Colors.white,
-          elevation: (district['newRequests'] ?? 0) > 0 ? 4 : 1,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          margin: const EdgeInsets.only(bottom: 12),
           child: ListTile(
             onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => DistrictPlacesScreen(districtId: district['id']))),
             title: Text(district['name'], style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF4A1010))),
-            subtitle: Text('${district['places']} Places Registered'),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if ((district['newRequests'] ?? 0) > 0)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(color: const Color(0xFF6D1B1B), borderRadius: BorderRadius.circular(12)),
-                    child: Text('${district['newRequests']} NEW', style: const TextStyle(color: Color(0xFFFFF4D6), fontSize: 11, fontWeight: FontWeight.bold)),
-                  ),
-                const Icon(Icons.chevron_right, color: Color(0xFFD4AF37)),
-              ],
-            ),
+            subtitle: Text('${district['places']} Places'),
+            trailing: (district['newRequests'] ?? 0) > 0 
+              ? Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(color: const Color(0xFF6D1B1B), borderRadius: BorderRadius.circular(12)),
+                  child: Text('${district['newRequests']} NEW', style: const TextStyle(color: Color(0xFFFFF4D6), fontSize: 10)),
+                )
+              : const Icon(Icons.chevron_right),
           ),
         );
       },
@@ -432,13 +386,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildUsersList() {
-    final filtered = users.where((u) => 
-      u['name'].toString().toLowerCase().contains(searchQuery.toLowerCase()) || 
-      u['phone'].toString().toLowerCase().contains(searchQuery.toLowerCase())
-    ).toList();
-
+    final filtered = users.where((u) => u['name'].toString().toLowerCase().contains(searchQuery.toLowerCase())).toList();
     if (filtered.isEmpty) return const Center(child: Text("No users found"));
-
     return ListView.builder(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       itemCount: filtered.length,
@@ -447,100 +396,52 @@ class _DashboardScreenState extends State<DashboardScreen> {
         return Card(
           color: Colors.white,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          margin: const EdgeInsets.only(bottom: 12),
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Text(user['name'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17, color: Color(0xFF4A1010))),
-                              const SizedBox(width: 8),
-                              if (user['isOngoing'] == true) 
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: Colors.green.shade50,
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(color: Colors.green.shade700),
-                                  ),
-                                  child: Text("ONGOING", style: TextStyle(color: Colors.green.shade700, fontSize: 10, fontWeight: FontWeight.bold)),
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 4),
-                          Text(user['phone'], style: const TextStyle(color: Color(0xFF6D1B1B), fontWeight: FontWeight.bold, fontSize: 14)),
-                        ],
-                      ),
-                    ),
-                    if (user['hasProposal'] == false)
-                      const Text("(No Proposal)", style: TextStyle(color: Colors.grey, fontSize: 11, fontStyle: FontStyle.italic)),
-                  ],
-                ),
-                const Divider(height: 24, thickness: 0.5),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _buildUserDetailRow(Icons.map, "District: ", user['district']),
-                          const SizedBox(height: 6),
-                          _buildUserDetailRow(Icons.location_city, "Taluk: ", user['taluk']),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      onPressed: () => _confirmRemoveUser(user),
-                      icon: const Icon(Icons.delete_outline, color: Colors.redAccent, size: 22),
-                    )
-                  ],
-                ),
-              ],
-            ),
+          child: ListTile(
+            title: Text(user['name'], style: const TextStyle(fontWeight: FontWeight.bold)),
+            subtitle: Text(user['phone']),
+            trailing: user['isOngoing'] == true 
+              ? const Chip(label: Text("Active", style: TextStyle(color: Colors.white, fontSize: 10)), backgroundColor: Colors.green)
+              : null,
           ),
         );
       },
     );
   }
 
-  Widget _buildUserDetailRow(IconData icon, String label, String value) {
-    return Row(
-      children: [
-        Icon(icon, size: 16, color: const Color(0xFFB8962E)),
-        const SizedBox(width: 8),
-        Text(label, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
-        Expanded(child: Text(value, style: const TextStyle(fontSize: 13, color: Colors.black87), overflow: TextOverflow.ellipsis)),
-      ],
-    );
-  }
-
-  void _confirmRemoveUser(Map<String, dynamic> user) {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text("Delete User?"),
-        content: Text("Permanently delete ${user['name']}?"),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text("Cancel")),
-          TextButton(
-            onPressed: () async {
-              await FirebaseFirestore.instance.collection('users').doc(user['id']).delete();
-              Navigator.pop(context);
+  // --- NEW: COMPLETED PROJECTS LIST ---
+  Widget _buildCompletedList() {
+    final filtered = completedProjects.where((p) => p['place'].toString().toLowerCase().contains(searchQuery.toLowerCase())).toList();
+    if (filtered.isEmpty) return const Center(child: Text("No completed projects found"));
+    
+    return ListView.builder(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      itemCount: filtered.length,
+      itemBuilder: (context, index) {
+        final project = filtered[index];
+        return Card(
+          color: Colors.white,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          margin: const EdgeInsets.only(bottom: 12),
+          child: ListTile(
+            leading: const CircleAvatar(backgroundColor: Colors.green, child: Icon(Icons.check, color: Colors.white)),
+            title: Text(project['place'] ?? 'Unknown', style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF4A1010))),
+            subtitle: Text("Budget: ₹${project['estimatedAmount'] ?? 0}"),
+            trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+            onTap: () {
+              // Open the Full Report using existing Completed Screen
+              Navigator.push(
+                context, 
+                MaterialPageRoute(
+                  builder: (_) => CompletedTempleDetailScreen(
+                    temple: project, 
+                    onUpdated: (val) {}, // No updates needed for completed
+                  )
+                )
+              );
             },
-            child: const Text("Delete", style: TextStyle(color: Colors.red)),
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 
@@ -570,19 +471,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   itemBuilder: (context, index) {
                     final notif = notifications[index];
                     return ListTile(
-                      leading: const CircleAvatar(
-                        backgroundColor: Color(0xFF6D1B1B),
-                        child: Icon(Icons.check_circle_outline, color: Colors.white),
-                      ),
                       title: Text(notif['message'], style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
-                      subtitle: Text(_formatTime(notif['time']), style: const TextStyle(fontSize: 12)),
-                      onTap: () {
-                        // Use the new click handler
-                        _handleNotificationClick(notif['projectId']);
-                      },
+                      subtitle: Text(_formatTime(notif['time'])),
+                      onTap: () => _handleNotificationClick(notif['projectId']),
                     );
                   }
-                )
+                ),
           ),
         ],
       ),
@@ -593,15 +487,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
     showModalBottomSheet(
       context: context,
       builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.logout, color: Colors.red), 
-              title: const Text('Logout'), 
-              onTap: () => Navigator.pop(context),
-            ),
-          ],
+        child: ListTile(
+          leading: const Icon(Icons.logout, color: Colors.red), 
+          title: const Text('Logout'), 
+          onTap: () => Navigator.pop(context),
         ),
       ),
     );
