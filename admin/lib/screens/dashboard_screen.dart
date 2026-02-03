@@ -53,7 +53,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
         .listen((projectsSnap) {
       
       for (var doc in projectsSnap.docs) {
-        _projectNamesCache[doc.id] = (doc.data()['place'] ?? 'Unknown Project').toString();
+        // Cache the 'place' (Area) name mapped to the Project ID
+        _projectNamesCache[doc.id] = (doc.data()['place'] ?? 'Unknown Area').toString();
       }
 
       // 2. Listen to Users
@@ -66,18 +67,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
       });
     });
 
-    // 3. Listen to Completion Requests (FIXED: Removed 'orderBy' to prevent Index Error)
+    // 3. Listen to Completion Requests
     _requestsSubscription = FirebaseFirestore.instance
         .collection('project_completion_requests')
         .where('status', isEqualTo: 'pending')
         .snapshots()
         .listen((requestsSnap) {
       
-      print("🔔 NOTIFICATION ALERT: Found ${requestsSnap.docs.length} pending requests"); // Debug Print
       _processNotifications(requestsSnap);
       
     }, onError: (e) {
-      print("🔥 FIREBASE ERROR: $e"); // Print error if any
+      print("🔥 FIREBASE ERROR: $e"); 
     });
   }
 
@@ -86,21 +86,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
     
     for (var doc in snap.docs) {
       final data = doc.data() as Map<String, dynamic>;
-      final projectId = data['projectId'] ?? '';
+      final projectId = (data['projectId'] ?? '').toString();
       
-      final projectName = _projectNamesCache[projectId] ?? 'Project #$projectId';
+      // Get the Area Name from cache
+      final areaName = _projectNamesCache[projectId] ?? 'Unknown Area';
       
       newNotifications.add({
         'id': doc.id, 
         'type': 'completion_request',
         'projectId': projectId,
-        'message': 'Completion Request: $projectName',
-        'time': data['createdAt'], // Store raw timestamp for sorting
+        // --- UPDATED TEXT HERE ---
+        'message': 'Project Completion Request : $areaName',
+        'time': data['createdAt'], 
         'read': false,
       });
     }
 
-    // Sort manually in Dart (Newest First)
+    // Sort manually (Newest First)
     newNotifications.sort((a, b) {
       Timestamp tA = a['time'] is Timestamp ? a['time'] : Timestamp.now();
       Timestamp tB = b['time'] is Timestamp ? b['time'] : Timestamp.now();
@@ -121,6 +123,44 @@ class _DashboardScreenState extends State<DashboardScreen> {
       return "${dt.hour}:${dt.minute.toString().padLeft(2, '0')}";
     }
     return 'Just now';
+  }
+
+  // --- Handle Click with Loading Indicator ---
+  Future<void> _handleNotificationClick(String projectId) async {
+    Navigator.pop(context); // Close Drawer
+
+    if (projectId.isEmpty) return;
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => const Center(child: CircularProgressIndicator(color: Color(0xFFD4AF37))),
+    );
+
+    try {
+      final doc = await FirebaseFirestore.instance.collection('projects').doc(projectId).get();
+
+      if (mounted) Navigator.pop(context); // Close Loader
+
+      if (doc.exists && mounted) {
+        Navigator.push(
+          context, 
+          MaterialPageRoute(
+            builder: (_) => TempleDetailScreen(
+              templeId: projectId, 
+              initialTempleData: doc.data()!
+            )
+          )
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Project not found")),
+        );
+      }
+    } catch (e) {
+      if (mounted) Navigator.pop(context);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Error: $e")));
+    }
   }
 
   void _processDashboardData(QuerySnapshot projectsSnap, QuerySnapshot usersSnap) {
@@ -536,30 +576,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       ),
                       title: Text(notif['message'], style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
                       subtitle: Text(_formatTime(notif['time']), style: const TextStyle(fontSize: 12)),
-                      onTap: () async {
-                        // CLOSE DRAWER
-                        Navigator.pop(context);
-                        
-                        // FETCH & NAVIGATE TO PROJECT
-                        final String projectId = notif['projectId'];
-                        if (projectId.isNotEmpty) {
-                          try {
-                            final doc = await FirebaseFirestore.instance.collection('projects').doc(projectId).get();
-                            if (doc.exists && context.mounted) {
-                              Navigator.push(
-                                context, 
-                                MaterialPageRoute(
-                                  builder: (_) => TempleDetailScreen(
-                                    templeId: projectId, 
-                                    initialTempleData: doc.data()!
-                                  )
-                                )
-                              );
-                            }
-                          } catch (e) {
-                            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Error opening project: $e")));
-                          }
-                        }
+                      onTap: () {
+                        // Use the new click handler
+                        _handleNotificationClick(notif['projectId']);
                       },
                     );
                   }
