@@ -1,7 +1,11 @@
 import 'package:flutter/material.dart';
-import 'district_places_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dart:async';
+import 'package:google_fonts/google_fonts.dart';
+
+// --- IMPORTS ---
+import 'district_places_screen.dart';
+import 'temple_detail_screen.dart'; 
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({Key? key}) : super(key: key);
@@ -11,17 +15,19 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
-  int activeTab = 0; // 0: Projects, 1: Users
+  int activeTab = 0; 
   String searchQuery = '';
-  bool showNotifications = false;
+  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   List<Map<String, dynamic>> districts = [];
   List<Map<String, dynamic>> users = [];
   List<Map<String, dynamic>> notifications = [];
+  Map<String, String> _projectNamesCache = {}; 
   bool isLoading = true;
 
   StreamSubscription? _projectsSubscription;
   StreamSubscription? _usersSubscription;
+  StreamSubscription? _requestsSubscription; 
 
   @override
   void initState() {
@@ -33,37 +39,96 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void dispose() {
     _projectsSubscription?.cancel();
     _usersSubscription?.cancel();
+    _requestsSubscription?.cancel();
     super.dispose();
   }
 
-  /// Real-time listeners automatically "refresh" the screen whenever 
-  /// data in Firebase changes because of the setState inside the listener.
   void _startRealTimeListeners() {
     setState(() => isLoading = true);
 
+    // 1. Listen to Projects (Cache names for notifications)
     _projectsSubscription = FirebaseFirestore.instance
         .collection('projects')
         .snapshots()
         .listen((projectsSnap) {
       
-      _usersSubscription?.cancel(); 
+      for (var doc in projectsSnap.docs) {
+        _projectNamesCache[doc.id] = (doc.data()['place'] ?? 'Unknown Project').toString();
+      }
+
+      // 2. Listen to Users
+      _usersSubscription?.cancel();
       _usersSubscription = FirebaseFirestore.instance
           .collection('users')
           .snapshots()
           .listen((usersSnap) {
-        _processData(projectsSnap, usersSnap);
+        _processDashboardData(projectsSnap, usersSnap);
       });
+    });
+
+    // 3. Listen to Completion Requests (FIXED: Removed 'orderBy' to prevent Index Error)
+    _requestsSubscription = FirebaseFirestore.instance
+        .collection('project_completion_requests')
+        .where('status', isEqualTo: 'pending')
+        .snapshots()
+        .listen((requestsSnap) {
+      
+      print("🔔 NOTIFICATION ALERT: Found ${requestsSnap.docs.length} pending requests"); // Debug Print
+      _processNotifications(requestsSnap);
+      
+    }, onError: (e) {
+      print("🔥 FIREBASE ERROR: $e"); // Print error if any
     });
   }
 
-  void _processData(QuerySnapshot projectsSnap, QuerySnapshot usersSnap) {
+  void _processNotifications(QuerySnapshot snap) {
+    List<Map<String, dynamic>> newNotifications = [];
+    
+    for (var doc in snap.docs) {
+      final data = doc.data() as Map<String, dynamic>;
+      final projectId = data['projectId'] ?? '';
+      
+      final projectName = _projectNamesCache[projectId] ?? 'Project #$projectId';
+      
+      newNotifications.add({
+        'id': doc.id, 
+        'type': 'completion_request',
+        'projectId': projectId,
+        'message': 'Completion Request: $projectName',
+        'time': data['createdAt'], // Store raw timestamp for sorting
+        'read': false,
+      });
+    }
+
+    // Sort manually in Dart (Newest First)
+    newNotifications.sort((a, b) {
+      Timestamp tA = a['time'] is Timestamp ? a['time'] : Timestamp.now();
+      Timestamp tB = b['time'] is Timestamp ? b['time'] : Timestamp.now();
+      return tB.compareTo(tA);
+    });
+
+    if (mounted) {
+      setState(() {
+        notifications = newNotifications;
+      });
+    }
+  }
+
+  String _formatTime(dynamic timestamp) {
+    if (timestamp == null) return 'Just now';
+    if (timestamp is Timestamp) {
+      final dt = timestamp.toDate();
+      return "${dt.hour}:${dt.minute.toString().padLeft(2, '0')}";
+    }
+    return 'Just now';
+  }
+
+  void _processDashboardData(QuerySnapshot projectsSnap, QuerySnapshot usersSnap) {
     try {
-      // We use Sets of User IDs for reliable mapping
       final Set<String> idsWithOngoing = {};
       final Set<String> idsWithProposals = {};
       final Map<String, Map<String, dynamic>> byDistrict = {};
 
-      // 1. Process Projects
       for (final doc in projectsSnap.docs) {
         final data = doc.data() as Map<String, dynamic>;
         final String dName = (data['district'] ?? '').toString().trim();
@@ -73,7 +138,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
         if (uId.isNotEmpty) {
           idsWithProposals.add(uId);
-          // Flag as ongoing if sanctioned OR status is specifically 'ongoing'
           if (isSanctioned || status == 'ongoing') {
             idsWithOngoing.add(uId);
           }
@@ -102,12 +166,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
         }
       }
 
-      // 2. Process Users
       final List<Map<String, dynamic>> allUsers = usersSnap.docs.map((doc) {
         final data = doc.data() as Map<String, dynamic>;
         final String currentUserId = doc.id;
         
-        // Helper to sanitize "null" or empty strings
         String sanitize(dynamic value) {
           if (value == null) return 'Not Assigned';
           String valStr = value.toString().trim();
@@ -118,7 +180,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         return {
           'id': currentUserId,
           'name': data['name'] ?? data['contactName'] ?? 'Unknown User',
-          'phone': data['phone'] ?? data['phoneNumber'] ?? data['contactPhone'] ?? 'N/A',
+          'phone': data['phone'] ?? data['phoneNumber'] ?? 'N/A',
           'district': sanitize(data['district']),
           'taluk': sanitize(data['taluk']),
           'isOngoing': idsWithOngoing.contains(currentUserId),
@@ -126,34 +188,32 @@ class _DashboardScreenState extends State<DashboardScreen> {
         };
       }).toList();
 
-      // Sort Users A-Z
       allUsers.sort((a, b) => a['name'].toString().toLowerCase().compareTo(b['name'].toString().toLowerCase()));
 
-      setState(() {
-        districts = byDistrict.values.toList();
-        districts.sort((a, b) {
-          int countA = a['newRequests'] as int;
-          int countB = b['newRequests'] as int;
-          if (countB != countA) return countB.compareTo(countA);
-          return a['name'].toString().compareTo(b['name'].toString());
+      if (mounted) {
+        setState(() {
+          districts = byDistrict.values.toList();
+          districts.sort((a, b) {
+            int countA = a['newRequests'] as int;
+            int countB = b['newRequests'] as int;
+            if (countB != countA) return countB.compareTo(countA);
+            return a['name'].toString().compareTo(b['name'].toString());
+          });
+          users = allUsers;
+          isLoading = false;
         });
-
-        users = allUsers; 
-        isLoading = false;
-        notifications = [{'id': '1', 'message': 'Database Updated', 'time': 'Just now', 'read': false}];
-      });
+      }
     } catch (e) {
       debugPrint('Error processing data: $e');
     }
   }
 
-  int get unreadCount => notifications.where((n) => n['read'] == false).length;
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      key: _scaffoldKey,
       backgroundColor: const Color(0xFFFFF7E8),
-      endDrawer: showNotifications ? _buildNotificationsDrawer() : null,
+      endDrawer: _buildNotificationsDrawer(),
       body: Builder(
         builder: (innerContext) {
           return Column(
@@ -192,7 +252,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 children: [
                   Row(
                     children: [
-                      IconButton(icon: const Icon(Icons.menu, color: Color(0xFFFFF4D6)), onPressed: _showAdminMenu),
+                      IconButton(
+                        icon: const Icon(Icons.menu, color: Color(0xFFFFF4D6)), 
+                        onPressed: _showAdminMenu
+                      ),
                       const SizedBox(width: 8),
                       const Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -203,7 +266,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       ),
                     ],
                   ),
-                  _buildNotificationIcon(context),
+                  _buildNotificationIcon(),
                 ],
               ),
               const SizedBox(height: 16),
@@ -221,17 +284,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildNotificationIcon(BuildContext context) {
+  Widget _buildNotificationIcon() {
     return Stack(
       children: [
         IconButton(
           icon: const Icon(Icons.notifications, color: Color(0xFFFFF4D6)),
           onPressed: () {
-            setState(() => showNotifications = true);
-            Scaffold.of(context).openEndDrawer();
+            _scaffoldKey.currentState?.openEndDrawer();
           },
         ),
-        if (unreadCount > 0)
+        if (notifications.isNotEmpty)
           Positioned(
             right: 8,
             top: 8,
@@ -239,7 +301,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
               padding: const EdgeInsets.all(4),
               decoration: const BoxDecoration(color: Color(0xFFD4AF37), shape: BoxShape.circle),
               constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
-              child: Text('$unreadCount', style: const TextStyle(color: Color(0xFF6D1B1B), fontSize: 10, fontWeight: FontWeight.bold)),
+              child: Text(
+                '${notifications.length}', 
+                style: const TextStyle(color: Color(0xFF6D1B1B), fontSize: 10, fontWeight: FontWeight.bold),
+                textAlign: TextAlign.center,
+              ),
             ),
           ),
       ],
@@ -438,7 +504,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Drawer _buildNotificationsDrawer() {
+  Widget _buildNotificationsDrawer() {
     return Drawer(
       backgroundColor: const Color(0xFFFFF7E8),
       child: Column(
@@ -461,11 +527,42 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ? const Center(child: Text("No new updates"))
               : ListView.builder(
                   itemCount: notifications.length, 
-                  itemBuilder: (context, index) => ListTile(
-                    leading: const Icon(Icons.info_outline, color: Color(0xFF6D1B1B)),
-                    title: Text(notifications[index]['message']),
-                    subtitle: Text(notifications[index]['time']),
-                  )
+                  itemBuilder: (context, index) {
+                    final notif = notifications[index];
+                    return ListTile(
+                      leading: const CircleAvatar(
+                        backgroundColor: Color(0xFF6D1B1B),
+                        child: Icon(Icons.check_circle_outline, color: Colors.white),
+                      ),
+                      title: Text(notif['message'], style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+                      subtitle: Text(_formatTime(notif['time']), style: const TextStyle(fontSize: 12)),
+                      onTap: () async {
+                        // CLOSE DRAWER
+                        Navigator.pop(context);
+                        
+                        // FETCH & NAVIGATE TO PROJECT
+                        final String projectId = notif['projectId'];
+                        if (projectId.isNotEmpty) {
+                          try {
+                            final doc = await FirebaseFirestore.instance.collection('projects').doc(projectId).get();
+                            if (doc.exists && context.mounted) {
+                              Navigator.push(
+                                context, 
+                                MaterialPageRoute(
+                                  builder: (_) => TempleDetailScreen(
+                                    templeId: projectId, 
+                                    initialTempleData: doc.data()!
+                                  )
+                                )
+                              );
+                            }
+                          } catch (e) {
+                            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Error opening project: $e")));
+                          }
+                        }
+                      },
+                    );
+                  }
                 )
           ),
         ],
